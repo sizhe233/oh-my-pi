@@ -509,9 +509,38 @@ def validate_candidate(candidate: str, base: str, upstream_sha: str, tag: str) -
         raise RuntimeError("Existing candidate modifies the fork workflow boundary")
 
 
+def discover() -> None:
+    """Report the latest stable release without merging, fetching or pushing Git refs."""
+    current = json.loads(Path(MANIFEST).read_text(encoding="utf-8"))
+    current_tag = current["releaseTag"]
+    current_sha = current["upstreamSha"]
+    current_match = TAG_PATTERN.fullmatch(current_tag)
+    if current["upstreamRepository"] != UPSTREAM or not current_match or not SHA_PATTERN.fullmatch(current_sha):
+        raise ValueError("Invalid fork sync manifest")
+    release, upstream_sha = release_info()
+    tag = release["tag_name"]
+    if tag == current_tag and upstream_sha != current_sha:
+        raise RuntimeError("Latest release tag moved since the recorded sync")
+    latest_match = TAG_PATTERN.fullmatch(tag)
+    if latest_match is None:
+        raise ValueError("Release is not an official stable version")
+    newer = tuple(map(int, latest_match.groups())) > tuple(map(int, current_match.groups()))
+    status = "New stable release available; no import attempted." if newer else "No newer stable release."
+    message = f"{status}\n\nFork: `{current_tag}` (`{current_sha}`)\n\nUpstream Latest: `{tag}` (`{upstream_sha}`)\n"
+    print(message, end="")
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(message)
+
+
 def main() -> None:
     if os.environ.get("GITHUB_REPOSITORY") != DESTINATION or os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise RuntimeError("Only the approved repository's trusted main workflow may import releases")
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise RuntimeError("Only a manual workflow dispatch may import releases")
+    requested_tag = os.environ.get("RELEASE_TAG", "")
+    if not TAG_PATTERN.fullmatch(requested_tag):
+        raise ValueError("Only official stable vMAJOR.MINOR.PATCH tags are accepted; a pinned tag is required")
     base = git("rev-parse", "HEAD").stdout.strip()
     if base != os.environ.get("GITHUB_SHA") or not SHA_PATTERN.fullmatch(base):
         raise RuntimeError("Trusted workflow checkout SHA mismatch")
@@ -521,7 +550,7 @@ def main() -> None:
     current_main = git("ls-remote", "--exit-code", destination, "refs/heads/main").stdout.split()[0]
     if current_main != base:
         raise RuntimeError("Main advanced after this workflow was queued; use a fresh run")
-    release, upstream_sha = release_info(os.environ.get("RELEASE_TAG", ""))
+    release, upstream_sha = release_info(requested_tag)
     tag = release["tag_name"]
     output("release_tag", tag)
     output("upstream_sha", upstream_sha)
@@ -557,13 +586,6 @@ def main() -> None:
         expected = prepare_merge(base, upstream_sha, release, branch)
         if git("rev-parse", f"{candidate}^{{tree}}").stdout != git("rev-parse", f"{expected}^{{tree}}").stdout:
             raise RuntimeError("Existing sync branch differs from the reproducible merge tree")
-        # Scheduled polls do not rebuild an existing candidate. Re-run failed jobs
-        # or manually dispatch this workflow to retry a transient CI failure.
-        if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
-            output("changed", "false")
-            output("candidate_sha", candidate)
-            output("sync_branch", branch)
-            return
     elif remote.returncode == 2:
         candidate = prepare_merge(base, upstream_sha, release, branch)
         token = os.environ.get("GH_SYNC_TOKEN", "")
@@ -609,7 +631,12 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
-    except (RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        if sys.argv[1:] == ["--discover"]:
+            discover()
+        elif len(sys.argv) == 1:
+            main()
+        else:
+            raise ValueError("Unsupported sync command")
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         print(f"::error::{error}", file=sys.stderr)
         sys.exit(1)

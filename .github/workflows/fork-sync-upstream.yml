@@ -3,13 +3,11 @@ name: Fork stable upstream sync
 # Only this workflow's import job can push, and it never runs imported project code.
 # PR creation/review/merge stays with the owner's existing GitHub connection.
 on:
-  schedule:
-    - cron: '24 * * * *'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional official stable vMAJOR.MINOR.PATCH tag (latest when blank)
-        required: false
+        description: Exact official stable tag (vMAJOR.MINOR.PATCH)
+        required: true
         type: string
   push:
     branches: [main, 'chore/automate-upstream-*']
@@ -17,8 +15,9 @@ on:
 permissions:
   contents: read
 
+# Serialize the complete manual candidate pipeline; fixture runs get their own group.
 concurrency:
-  group: fork-stable-upstream-sync
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'fork-stable-upstream-import' || format('fork-stable-upstream-fixtures-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -37,7 +36,7 @@ jobs:
   import:
     name: Import stable upstream into a sync branch
     needs: validate-importer
-    if: github.ref == 'refs/heads/main' && github.repository == 'sizhe233/oh-my-pi'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'sizhe233/oh-my-pi'
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     permissions:

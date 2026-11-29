@@ -34,6 +34,7 @@ class SyncFixture(unittest.TestCase):
             "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
             "GITHUB_REPOSITORY": SYNC.DESTINATION, "GITHUB_REF": "refs/heads/main",
             "GITHUB_EVENT_NAME": "workflow_dispatch", "GH_SYNC_TOKEN": "fixture-token-not-a-secret",
+            "RELEASE_TAG": "v1.1.0",
         }, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -597,8 +598,8 @@ class SyncFixture(unittest.TestCase):
         self.assertEqual(environment["GIT_CONFIG_KEY_0"], f"http.https://github.com/{SYNC.DESTINATION}.git.extraheader")
         self.assertFalse(any(env is not None for command, env in self.calls if command[0] != "push"))
 
-    def test_manual_retry_reuses_exact_candidate_and_schedule_skips_rebuild(self):
-        """Retries preserve the published SHA and do not rewrite or rebuild a scheduled candidate."""
+    def test_manual_retry_reuses_exact_candidate(self):
+        """Manual retries preserve the published SHA without pushing another commit."""
         original = self.invoke()["candidate_sha"]
         self.checkout()
         self.calls.clear()
@@ -606,10 +607,54 @@ class SyncFixture(unittest.TestCase):
         self.assertEqual(retried["candidate_sha"], original)
         self.assertEqual(retried["changed"], "true")
         self.assertFalse(any(args[0] == "push" for args, _ in self.calls))
-        self.checkout()
-        os.environ["GITHUB_EVENT_NAME"] = "schedule"
-        self.assertEqual(self.invoke()["changed"], "false")
-        self.assertEqual(self.run_git(self.remote, "rev-parse", f"sync/upstream-v1.1.0-{self.base}").stdout.strip(), original)
+
+    def test_import_refuses_schedule_and_push_before_git_or_api(self):
+        for event in ("schedule", "push"):
+            with self.subTest(event=event), patch.dict(os.environ, GITHUB_EVENT_NAME=event):
+                with self.assertRaisesRegex(RuntimeError, "Only a manual workflow dispatch"):
+                    self.invoke()
+        self.assertFalse(self.calls)
+        self.assertFalse(self.api_calls)
+
+    def test_import_refuses_missing_or_blank_tag_before_git_or_api(self):
+        os.environ.pop("RELEASE_TAG")
+        with self.assertRaisesRegex(ValueError, "pinned tag is required"):
+            self.invoke()
+        for tag in ("", " ", "v1.1.0-beta.1"):
+            with self.subTest(tag=tag), patch.dict(os.environ, RELEASE_TAG=tag):
+                with self.assertRaisesRegex(ValueError, "pinned tag is required"):
+                    self.invoke()
+        self.assertFalse(self.calls)
+        self.assertFalse(self.api_calls)
+
+    def test_discovery_reports_newer_and_current_without_git(self):
+        before = self.remote_refs()
+        summary = self.root / "summary.md"
+        for tag, sha, expected in (
+            ("v1.0.0", self.base, "New stable release available"),
+            ("v1.1.0", self.upstream_sha, "No newer stable release"),
+        ):
+            self.write(self.work, SYNC.MANIFEST, json.dumps({
+                "upstreamRepository": SYNC.UPSTREAM, "releaseTag": tag, "upstreamSha": sha,
+            }))
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule", GITHUB_STEP_SUMMARY=str(summary)):
+                stream = io.StringIO()
+                with redirect_stdout(stream):
+                    SYNC.discover()
+            self.assertIn(expected, stream.getvalue())
+            self.assertIn(expected, summary.read_text())
+        self.assertFalse(self.calls)
+        self.assertEqual(self.remote_refs(), before)
+        self.assertEqual(self.api_calls.count("releases/latest"), 2)
+
+    def test_discovery_does_not_hide_release_lookup_failure(self):
+        self.write(self.work, SYNC.MANIFEST, json.dumps({
+            "upstreamRepository": SYNC.UPSTREAM, "releaseTag": "v1.0.0", "upstreamSha": self.base,
+        }))
+        with patch.object(SYNC, "api", side_effect=OSError("fixture upstream unavailable")):
+            with self.assertRaisesRegex(OSError, "upstream unavailable"):
+                SYNC.discover()
+        self.assertFalse(self.calls)
 
     def test_new_trusted_base_uses_new_branch_without_rewriting_old_candidates(self):
         """A reviewed main change can import the same release while prior candidate refs stay intact."""
@@ -1019,20 +1064,18 @@ class OverlayTests(SyncFixture):
         self.assertEqual(self.run_git(self.work, 'show', '-s', '--format=%P', candidate).stdout.strip().split(),
                          [self.base, self.upstream_sha])
 
-    def test_overlay_main_publish_and_manual_schedule_reuse(self):
+    def test_overlay_main_publish_and_manual_reuse(self):
         self.main_overlay_fixture()
         first = self.invoke()
         self.assert_safe_overlay_candidate(first['candidate_sha'])
         self.assertEqual(len([args for args, _ in self.calls if args[0] == 'push']), 1)
-        for event, changed in [('workflow_dispatch', 'true'), ('schedule', 'false')]:
-            self.checkout()
-            self.calls.clear()
-            os.environ['GITHUB_EVENT_NAME'] = event
-            result = self.invoke()
-            self.assertEqual(result['candidate_sha'], first['candidate_sha'])
-            self.assertEqual(result['changed'], changed)
-            self.assertFalse(any(args[0] == 'push' for args, _ in self.calls))
-            self.assert_safe_overlay_candidate(result['candidate_sha'])
+        self.checkout()
+        self.calls.clear()
+        result = self.invoke()
+        self.assertEqual(result['candidate_sha'], first['candidate_sha'])
+        self.assertEqual(result['changed'], 'true')
+        self.assertFalse(any(args[0] == 'push' for args, _ in self.calls))
+        self.assert_safe_overlay_candidate(result['candidate_sha'])
 
     def test_overlay_main_rejects_forged_product_reuse(self):
         self.main_overlay_fixture()
@@ -1115,8 +1158,8 @@ class ScriptPreservationTests(OverlayTests):
         self.assertEqual(SYNC.script_record(candidate,'scripts/ci-build-upload.ts')['mode'],'100755')
         self.assertEqual(self.run_git(self.work,'show',candidate+':scripts/ci-build-upload.ts').stdout,'reviewed script\n')
 
-    def test_script_main_publish_and_manual_schedule_reuse(self):
-        OverlayTests.test_overlay_main_publish_and_manual_schedule_reuse(self)
+    def test_script_main_publish_and_manual_reuse(self):
+        OverlayTests.test_overlay_main_publish_and_manual_reuse(self)
 
     def test_script_main_rejects_forged_product_reuse(self):
         OverlayTests.test_overlay_main_rejects_forged_product_reuse(self)
