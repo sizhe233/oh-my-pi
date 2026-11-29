@@ -5,11 +5,14 @@ from `can1357/oh-my-pi`. It does not follow every upstream commit.
 
 ## Trust and merge boundary
 
-`Fork stable upstream sync` checks hourly at minute 24 UTC (GitHub may delay
-scheduled runs). Every push to main also checks for the next stable release,
-so a release published while the previous candidate was being validated does
-not have to wait for another scheduled poll. Already-integrated releases are
-no-ops; a sync-branch push does not trigger another import.
+`Fork stable upstream discovery` checks hourly at minute 24 UTC (GitHub may
+delay scheduled runs). It reports upstream Latest and the fork's recorded
+stable release in the run summary, without attempting a merge or push.
+Pushes to main and `chore/automate-upstream-*` still run the read-only importer
+fixtures. To import, manually dispatch `Fork stable upstream sync` on main
+with an explicit stable tag, such as `v19.0.1`. If reviewed conflict data is
+merged first, re-dispatch the same tag against the new main. Already-integrated
+releases are no-ops. Final-main package and browser checks still run on push.
 The importer uses the workflow and script from the exact trusted main SHA.
 Only its import job receives this repository's temporary `GITHUB_TOKEN` with
 `contents: write`. This capability is technically repository-wide; the script
@@ -25,8 +28,9 @@ automation without a push unless their exact inputs and combined resolutions
 were reviewed and committed on trusted main as described below. Unknown or
 changed conflicts always stop. Existing sync branches are verified and never
 force-overwritten. Changed tags, version mismatches and stale-base candidates stop for
-review. Re-run failed jobs for transient CI failures; scheduled polls do not
-rebuild an already-published candidate.
+review. Re-run failed jobs for transient CI failures; only a pinned manual
+dispatch can validate an existing candidate again. Discovery and push fixtures
+do not share the importer queue.
 
 The complete fork `.github/workflows` tree is deliberately preserved. Official
 workflow additions and edits are **not automatically adopted or enabled**:

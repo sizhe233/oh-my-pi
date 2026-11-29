@@ -1,0 +1,26 @@
+name: Fork stable upstream discovery
+
+on:
+  schedule:
+    - cron: '24 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-stable-upstream-discovery
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Report latest official stable release
+    if: github.ref == 'refs/heads/main' && github.repository == 'sizhe233/oh-my-pi'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compare release and fork manifest without importing
+        run: python3 scripts/fork-sync-upstream.py --discover
