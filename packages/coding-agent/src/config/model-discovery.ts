@@ -20,9 +20,12 @@ import {
 import {
 	fetchLiteLLMRichModels,
 	fetchLmStudioNativeModelMetadata,
+	fetchOpenRouterChatModels,
 	isSelectableLiteLLMModelMode,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS,
+	OPENROUTER_BASE_URL,
+	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import {
@@ -509,9 +512,45 @@ export function discoverModelsByProviderType(
 			return discoverProxyModels(providerConfig, ctx);
 		case "litellm":
 			return discoverLiteLLMModels(providerConfig, ctx);
+		case "openrouter":
+			return discoverOpenRouterModels(providerConfig, ctx);
 		case "apple-foundation-models":
 			return discoverAppleFoundationModels(providerConfig);
 	}
+}
+
+/**
+ * Lists OpenRouter's public chat roster for an endpoint that fronts OpenRouter
+ * under its own URL and auth. The roster comes from openrouter.ai without
+ * this provider's credentials; rows serve through the provider's `baseUrl`
+ * (OpenRouter itself when omitted) and `api`, under OpenRouter's wire policy.
+ */
+async function discoverOpenRouterModels(
+	providerConfig: DiscoveryProviderConfig,
+	ctx: DiscoveryContext,
+): Promise<Model<Api>[]> {
+	const specs = await fetchOpenRouterChatModels({
+		fetch: ctx.fetch,
+		timeoutMs: providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS,
+	});
+	if (!specs) throw new Error(`OpenRouter model list unavailable from ${OPENROUTER_BASE_URL}/models`);
+	const models: Model<Api>[] = [];
+	for (const spec of specs) {
+		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+			buildDiscoveredModel(
+				{
+					...spec,
+					api: providerConfig.api,
+					provider: providerConfig.provider,
+					baseUrl: providerConfig.baseUrl ?? OPENROUTER_BASE_URL,
+					headers: providerConfig.headers,
+				},
+				"openrouter",
+			),
+		);
+		if (model) models.push(model);
+	}
+	return models;
 }
 
 /**
@@ -921,15 +960,23 @@ function extractOpenAIModelsListInputCapabilities(item: {
 
 /**
  * Map an explicit non-chat output modality onto the runner kind and API that
- * serves it. Only endpoint-unambiguous tasks are routed: a row whose sole
- * output is `embeddings` or an image answers through the `/embeddings` and
- * `/images/generations` surfaces of the same OpenAI-compatible root the
- * provider already serves its model list from.
+ * serves it, on the same OpenAI-compatible root the provider already serves
+ * its model list from. Only a sole output that names its task is routed:
+ * `embeddings` (`/embeddings`), `image` (`/images/generations`), and
+ * OpenRouter's `speech` (`/audio/speech`) and `transcription`
+ * (`/audio/transcriptions`). Outputs come from the row's arrays or
+ * OpenRouter's `architecture.modality` summary (`text->speech`).
  *
- * Anything else stays chat. Rows that also emit `text` are ordinary (multimodal)
- * chat models, and an `audio` or `video` output alone cannot distinguish a TTS
- * SKU from a music generator, or a chat response from a video-job API — those
- * need explicit task metadata this list shape does not carry.
+ * Anything else stays chat. Rows that also emit `text` are ordinary
+ * (multimodal) chat models, and an `audio` or `video` output alone cannot
+ * distinguish a TTS SKU from a music generator, or a chat response from a
+ * video-job API: Poe lists TTS voices, music generators and `gpt-audio` alike
+ * as `text->audio` and serves them all on `/chat/completions`. Text from audio
+ * input reads the same for a transcriber and an audio-understanding chat model.
+ * OpenRouter's `decisions` output is left alone too: it names a task but not
+ * the wire (OpenRouter's own `/decisions` takes the System One body, OpenAI's
+ * Decisions API another). A row that declares nothing keeps the provider's
+ * chat API.
  */
 function extractOpenAIModelsListOutputTask(item: {
 	output?: unknown;
@@ -937,15 +984,25 @@ function extractOpenAIModelsListOutputTask(item: {
 	architecture?: unknown;
 }): { kind: KindApiKind; api: Api } | undefined {
 	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
-	const modalities = collectModalities([item.output, item.output_modalities, architecture?.output_modalities]);
-	if (modalities.size !== 1) return undefined;
-	const [modality] = modalities;
+	const summary = typeof architecture?.modality === "string" ? architecture.modality.split("->") : [];
+	const output = collectModalities([
+		item.output,
+		item.output_modalities,
+		architecture?.output_modalities,
+		summary.length === 2 ? summary[1].split("+") : undefined,
+	]);
+	if (output.size !== 1) return undefined;
+	const [modality] = output;
 	switch (modality) {
 		case "embedding":
 		case "embeddings":
 			return { kind: "embedding", api: "openai-embeddings" };
 		case "image":
 			return { kind: "image", api: "openai-images" };
+		case "speech":
+			return { kind: "tts", api: "openai-speech" };
+		case "transcription":
+			return { kind: "stt", api: "openai-transcriptions" };
 		default:
 			return undefined;
 	}
@@ -1000,8 +1057,8 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
 type AdvertisedReasoning =
 	/** The row states it does not reason. */
 	| { kind: "none" }
-	/** The row confirms reasoning without advertising a controllable ladder. */
-	| { kind: "native" }
+	/** The row confirms reasoning without advertising a controllable ladder, and may state whether thinking can be off. */
+	| { kind: "native"; requiresEffort?: boolean }
 	/** The row advertises an effort ladder, whether it accepts `none`, its aliases, and whether thinking can be off. */
 	| {
 			kind: "ladder";
@@ -1018,8 +1075,11 @@ type AdvertisedReasoning =
  * (`supported_reasoning_levels: [{ effort }]`, `default_reasoning_level`);
  * other gateways may advertise the same fields top-level, along with
  * `reasoning_effort_map` (where an unserved request lands) and
- * `reasoning_required`. Returns undefined when the row says nothing usable
- * about reasoning.
+ * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
+ * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
+ * both shapes keeps the flat ladder and ignores the object, and each default
+ * applies only to the ladder of its own shape. Returns undefined when the row
+ * says nothing usable about reasoning.
  *
  * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
  * rather than `undefined`: the caller must be able to tell "this endpoint says
@@ -1029,6 +1089,7 @@ type AdvertisedReasoning =
  */
 function extractAdvertisedReasoning(item: {
 	metadata?: unknown;
+	pricing?: unknown;
 	supported_reasoning_levels?: unknown;
 	default_reasoning_level?: unknown;
 	reasoning?: unknown;
@@ -1039,16 +1100,29 @@ function extractAdvertisedReasoning(item: {
 	// codex-lb nests every reasoning field under `metadata`; read the denial from
 	// the same place the ladder below comes from, or a nested `reasoning: false`
 	// would keep the reference dial alive.
-	if ((metadata?.reasoning ?? item.reasoning) === false) return { kind: "none" };
-	const raw = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoning = metadata?.reasoning ?? item.reasoning;
+	if (reasoning === false) return { kind: "none" };
+	const flatLevels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
+	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
+	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
+	// `false` must not veto an identity lock.
+	const requiresEffort =
+		metadata?.reasoning_required ??
+		item.reasoning_required ??
+		(reasoningObject?.mandatory === true ? true : undefined);
 	const efforts = extractReasoningLevels(raw);
 	if (efforts === undefined) {
-		return (metadata?.reasoning ?? item.reasoning) === true ? { kind: "native" } : undefined;
+		if (reasoning === true) return { kind: "native" };
+		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
+			? { kind: "native", requiresEffort }
+			: undefined;
 	}
-	const rawDefault = metadata?.default_reasoning_level ?? item.default_reasoning_level;
+	const rawDefault = reasoningObject
+		? reasoningObject.default_effort
+		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
 	const defaultLevel = advertisedReasoningEffort(rawDefault);
 	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
-	const requiresEffort = metadata?.reasoning_required ?? item.reasoning_required;
 	return {
 		kind: "ladder",
 		efforts,
@@ -1111,7 +1185,13 @@ function withAdvertisedEfforts(
 ): ModelSpec<Api> {
 	if (advertised === undefined) return spec;
 	if (advertised.kind === "none") return withoutReasoning(spec, isAnthropic);
-	if (advertised.kind === "native") return { ...spec, reasoning: true };
+	if (advertised.kind === "native") {
+		if (advertised.requiresEffort === undefined) return { ...spec, reasoning: true };
+		// Like `mapOpenRouterThinking`: keep the inherited or identity-derived ladder
+		// under the row's own lock; an explicit `false` overrides an identity lock.
+		const ladder = spec.thinking ?? resolveModelPolicy({ ...spec, reasoning: true }).thinking;
+		return { ...spec, reasoning: true, thinking: ladder && { ...ladder, requiresEffort: advertised.requiresEffort } };
+	}
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
 	// setting, so pinning it to the ladder's first tier would start every gateway
@@ -1241,6 +1321,7 @@ export async function discoverOpenAIModelsList(
 						architecture?: unknown;
 						mode?: unknown;
 						metadata?: unknown;
+						pricing?: unknown;
 						supported_reasoning_levels?: unknown;
 						default_reasoning_level?: unknown;
 						reasoning?: unknown;
@@ -1315,9 +1396,9 @@ export async function discoverOpenAIModelsList(
 				reasoning: false,
 				input,
 				supportsTools: false,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				// Embeddings and judges cap their input by context; image jobs
-				// carry no token window. None produces output tokens.
+				cost: perTokenPricingCost(task.kind === "embedding" ? item.pricing : undefined),
+				// Embeddings, judges, speech and transcription cap their input by
+				// context; image jobs carry no token window. None produces output tokens.
 				contextWindow: task.kind === "image" ? null : reportedContextWindow,
 				maxTokens: null,
 				headers: baseHeaders,
@@ -1352,9 +1433,9 @@ export async function discoverOpenAIModelsList(
 			input,
 			...(providerConfig.discovery.type === "lm-studio" ? { imageInputDecoder: "stb" as const } : {}),
 			// Proxy/gateway pricing is provider-specific and rarely matches
-			// upstream bundled catalogs, so keep costs local-unknown even
-			// when we successfully recover the upstream model identity.
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			// upstream bundled catalogs, so never inherit the reference cost;
+			// only the row's own advertised rates count.
+			cost: perTokenPricingCost(item.pricing),
 			contextWindow,
 			// Cap a provider-advertised output limit or the reference's output limit at
 			// the discovered context window so a larger limit can never request more

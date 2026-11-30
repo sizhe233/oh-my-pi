@@ -13,9 +13,11 @@ import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../irc/irc-types";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type {
+	AgentModelChange,
+	AgentModelSelectionState,
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
@@ -248,6 +250,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	waitForRunEnd(): Promise<void> {
 		return mainBridge().remote.call("waitForRunEnd", this);
+	}
+
+	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
+		return mainBridge().remote.call("applyAgentModelChange", this, change);
 	}
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {

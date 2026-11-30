@@ -13,16 +13,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { createBrowserPrelude, resolveBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import {
 	attachPageWithTimeout,
+	buildSpawnArgs,
 	findFreeCdpPort,
 	findReusableCdp,
 	gracefulKillTreeOnce,
+	normalizeAppArgs,
 	pickElectronTarget,
 	probeCdpStatus,
 	resolveAttachTarget,
-	resolveSpawnArgs,
 	selectRelayTargetId,
 	waitForCdp,
 	waitForMainFrame,
@@ -39,7 +40,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { acquireTab, getTab, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { acquireTab, getTab, listTabs, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	type Browser,
@@ -185,6 +186,173 @@ async function spawnDisposableExecutable(args: string[] = []): Promise<Disposabl
 			await fs.rm(tempDir, { recursive: true, force: true });
 		},
 	};
+}
+
+interface CdpMessage {
+	id?: number;
+	method?: string;
+	sessionId?: string;
+	params?: {
+		targetId?: string;
+		sessionId?: string;
+		waitingForDebugger?: boolean;
+		targetInfo?: { targetId: string; type: string };
+	};
+	result?: { targetId?: string; targetInfos?: Array<{ targetId: string; type: string }> };
+}
+
+/** A rejection no run owns, as a Puppeteer event handler's would be: run as a tab's code, it ends the tab's worker. */
+const END_WORKER = `
+	const err = new Error("library-internal");
+	err.stack = "Error: library-internal\\n    at #onFileChooser (puppeteer/Page.js:1:1)";
+	Promise.reject(err);
+	await Promise.withResolvers().promise;
+`;
+
+/**
+ * A CDP endpoint in front of real Chromium. `scoped`: it behaves like Lightpanda, so each connection sees only the
+ * pages it created, and its pages close when it disconnects. `failTargetQueries`: `Target.getTargets` and a
+ * `Target.getTargetInfo` for a page fail, as on an endpoint that does not implement them.
+ */
+function startCdpProxy(
+	upstream: string,
+	{ scoped, failTargetQueries = false }: { scoped: boolean; failTargetQueries?: boolean },
+): { url: string; stop(): void } {
+	// Page and tab target id → the connection that created it. Chromium announces a created page's tab and page
+	// targets before answering `Target.createTarget`, so a connection waiting on one claims both.
+	const owners = new Map<string, number>();
+	let nextConnection = 0;
+	// Ids of the proxy's own requests upstream, above any a client sends here.
+	const PROXY_REQUEST_IDS = 1_000_000_000;
+	interface Connection {
+		id: number;
+		upstream: WebSocket;
+		queued: string[] | null;
+		pendingCreates: number;
+		hiddenSessions: Set<string>;
+		ownedRequests: Map<number, string>;
+		nextRequestId: number;
+	}
+	const visible = (conn: Connection, targetId: string, type: string): boolean => {
+		if (!scoped || (type !== "page" && type !== "tab")) return true;
+		const owner = owners.get(targetId);
+		if (owner === undefined && conn.pendingCreates > 0) owners.set(targetId, conn.id);
+		return owners.get(targetId) === conn.id;
+	};
+	const server = Bun.serve<Connection>({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(req, srv) {
+			const url = new URL(req.url);
+			if (url.pathname === "/json/version") {
+				return Response.json({ Browser: "Chrome", webSocketDebuggerUrl: `ws://${url.host}/devtools/browser` });
+			}
+			const id = nextConnection++;
+			const data: Connection = {
+				id,
+				upstream: new WebSocket(upstream),
+				queued: [],
+				pendingCreates: 0,
+				hiddenSessions: new Set(),
+				ownedRequests: new Map(),
+				nextRequestId: PROXY_REQUEST_IDS,
+			};
+			if (srv.upgrade(req, { data })) return undefined;
+			return new Response("not found", { status: 404 });
+		},
+		websocket: {
+			open(ws) {
+				const conn = ws.data;
+				conn.upstream.onopen = () => {
+					for (const message of conn.queued ?? []) conn.upstream.send(message);
+					conn.queued = null;
+				};
+				conn.upstream.onclose = () => ws.close();
+				conn.upstream.onmessage = event => {
+					const message = JSON.parse(String(event.data)) as CdpMessage;
+					// Answers to the proxy's own requests below.
+					if (message.id !== undefined && message.id >= PROXY_REQUEST_IDS) return;
+					if (message.sessionId && conn.hiddenSessions.has(message.sessionId)) return;
+					if (scoped && message.id !== undefined && conn.ownedRequests.get(message.id) === "Target.createTarget") {
+						conn.pendingCreates--;
+						if (message.result?.targetId) owners.set(message.result.targetId, conn.id);
+					}
+					if (message.id !== undefined) conn.ownedRequests.delete(message.id);
+					if (message.result?.targetInfos) {
+						message.result.targetInfos = message.result.targetInfos.filter(info =>
+							visible(conn, info.targetId, info.type),
+						);
+					}
+					const info = message.params?.targetInfo;
+					if (info && !visible(conn, info.targetId, info.type)) {
+						const sessionId = message.params?.sessionId;
+						if (message.method === "Target.attachedToTarget" && sessionId) {
+							conn.hiddenSessions.add(sessionId);
+							// Chromium paused the target for this connection's auto-attach, which never learns of it: resume
+							// and let it go, or the other connection's page never navigates.
+							if (message.params?.waitingForDebugger) {
+								conn.upstream.send(
+									JSON.stringify({
+										id: conn.nextRequestId++,
+										method: "Runtime.runIfWaitingForDebugger",
+										sessionId,
+									}),
+								);
+							}
+							conn.upstream.send(
+								JSON.stringify({
+									id: conn.nextRequestId++,
+									method: "Target.detachFromTarget",
+									params: { sessionId },
+								}),
+							);
+						}
+						return;
+					}
+					const targetId = message.params?.targetId;
+					if (targetId && owners.has(targetId) && owners.get(targetId) !== conn.id) return;
+					ws.send(JSON.stringify(message));
+				};
+			},
+			message(ws, raw) {
+				const conn = ws.data;
+				const message = JSON.parse(String(raw)) as CdpMessage;
+				const targetId = message.params?.targetId;
+				if (
+					failTargetQueries &&
+					(message.method === "Target.getTargets" || (message.method === "Target.getTargetInfo" && targetId))
+				) {
+					ws.send(JSON.stringify({ id: message.id, error: { code: -32000, message: "Internal error" } }));
+					return;
+				}
+				if (scoped && targetId && message.method?.startsWith("Target.") && owners.get(targetId) !== conn.id) {
+					ws.send(
+						JSON.stringify({ id: message.id, error: { code: -32602, message: "No target with given id found" } }),
+					);
+					return;
+				}
+				if (message.id !== undefined && message.method) conn.ownedRequests.set(message.id, message.method);
+				if (message.method === "Target.createTarget") conn.pendingCreates++;
+				if (conn.queued) conn.queued.push(String(raw));
+				else conn.upstream.send(String(raw));
+			},
+			close(ws) {
+				const conn = ws.data;
+				// The connection's pages go with it, as Lightpanda's do.
+				for (const [targetId, owner] of owners) {
+					if (owner !== conn.id) continue;
+					if (conn.upstream.readyState === WebSocket.OPEN) {
+						conn.upstream.send(
+							JSON.stringify({ id: conn.nextRequestId++, method: "Target.closeTarget", params: { targetId } }),
+						);
+					}
+					owners.delete(targetId);
+				}
+				conn.upstream.close();
+			},
+		},
+	});
+	return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }
 
 describe("pickElectronTarget", () => {
@@ -477,6 +645,30 @@ describe("pickElectronTarget", () => {
 		}
 	}, 10_000);
 
+	test("reuses an explicit app without launch defaults but requires explicitly requested switches", async () => {
+		const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
+		const existing = await spawnDisposableExecutable([`--remote-debugging-port=${cdp.port}`]);
+		const reuse = async (argv?: string[], insecure?: boolean) => {
+			const kind = await resolveBrowserKind(
+				{ action: "open", app: existing.path, argv, insecure },
+				makeSession(),
+				{},
+			);
+			if (kind.kind !== "spawned") throw new Error("Expected an executable app");
+			return findReusableCdp(kind.path, { appArgs: kind.args });
+		};
+		try {
+			expect(await reuse()).toEqual({ cdpUrl: `http://127.0.0.1:${cdp.port}`, pid: existing.pid });
+			await expect(reuse(["--allow-file-access-from-files"])).rejects.toThrow(
+				"without the requested args --allow-file-access-from-files",
+			);
+			await expect(reuse(undefined, true)).rejects.toThrow("without the requested args --ignore-certificate-errors");
+		} finally {
+			await existing.close();
+			cdp.stop(true);
+		}
+	});
+
 	test("does not reuse a live CDP endpoint belonging to a different profile", async () => {
 		const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
 		const profile = path.join(os.tmpdir(), `omp-cdp-profile-${crypto.randomUUID()}`);
@@ -600,8 +792,6 @@ describe("pickElectronTarget", () => {
 				"--no-default-browser-check",
 				"--use-mock-keychain",
 				"--password-store=basic",
-				// `open` always adds this to a spawned app; without it the open keys a second browser.
-				"--allow-file-access-from-files",
 				...RENDERER_PRIORITY_ARGS,
 			];
 			const child = Bun.spawn(
@@ -677,8 +867,6 @@ describe("pickElectronTarget", () => {
 				"--no-first-run",
 				"--use-mock-keychain",
 				"--password-store=basic",
-				// `open` always adds this to a spawned app; without it the open keys a second browser.
-				"--allow-file-access-from-files",
 				...RENDERER_PRIORITY_ARGS,
 				`--user-data-dir=${profile}`,
 			];
@@ -833,6 +1021,25 @@ return { observed, window: measured.window, diagnostic: {
 				expect((await invoke(pageSize)).details).toMatchObject({
 					value: { width: 400, height: 800, deviceScaleFactor: 2 },
 				});
+				// A viewport larger than the user's window is still just emulation on this tab.
+				const emulated = await invoke({
+					action: "run",
+					name,
+					code: `const client = await page.createCDPSession();
+try {
+	const { windowId, bounds } = await client.send("Browser.getWindowForTarget");
+	const width = bounds.width + 200;
+	await tab.emulate({ viewport: { width, height: 800, scale: 2 } });
+	const after = await client.send("Browser.getWindowBounds", { windowId });
+	return {
+		viewportApplied: (await tab.evaluate(() => innerWidth)) === width,
+		windowUnchanged: after.bounds.width === bounds.width && after.bounds.height === bounds.height,
+	};
+} finally {
+	await client.detach();
+}`,
+				});
+				expect(emulated.details).toMatchObject({ value: { viewportApplied: true, windowUnchanged: true } });
 				await invoke({ action: "close", name });
 				// An explicit borrowed target keeps its native geometry, including on reuse.
 				const observer = await (await loadPuppeteer()).connect({ browserURL: app, defaultViewport: null });
@@ -918,6 +1125,126 @@ return { observed, window: measured.window, diagnostic: {
 				expect(targetPage.url()).toBe(requested);
 			} finally {
 				if (opened) await invokeBrowser({ action: "close", name: tabName });
+			}
+		},
+		30_000,
+	);
+
+	// Launches real headless Chromium; skipped where Chrome's system libraries are absent.
+	test.skipIf(!CHROMIUM_AVAILABLE)(
+		"keeps a tab on a connection-scoped CDP endpoint through tab listing and a worker exit",
+		async () => {
+			const launched = sharedHeadless;
+			if (!launched || !("browser" in launched)) throw new Error("Expected a shared Puppeteer browser");
+			const proxy = startCdpProxy(launched.wsEndpoint, { scoped: true });
+			const session = makeSession();
+			const prelude = createBrowserPrelude(session);
+			const context = { session, toolCallId: "browser-attach-connection-scoped" };
+			const name = `attach-connection-scoped-${process.pid}-${Math.random().toString(36).slice(2)}`;
+			const url = "data:text/html,<title>connection-scoped-page</title>";
+
+			try {
+				await prelude.invoke(
+					{ action: "open", name, url, app: proxy.url, init_scripts: ["window.fromInit = 'yes';"] },
+					context,
+				);
+				await prelude.invoke(
+					{ action: "run", name, code: "await tab.evaluate(() => { window.marker = 1; });" },
+					context,
+				);
+				// The supervisor's own connection cannot see the page, which is not a page that closed.
+				expect(listTabs().map(tab => tab.name)).toContain(name);
+
+				const exit = await rejectionOf(prelude.invoke({ action: "run", name, code: END_WORKER }, context));
+				expect(exit instanceof Error ? exit.message : String(exit)).toContain(
+					"the tab's page closed with it, so omp is opening a new page for the tab on a new worker",
+				);
+				const after = await prelude.invoke(
+					{
+						action: "run",
+						name,
+						code: "return { title: await tab.title(), marker: await tab.evaluate(() => window.marker ?? null), fromInit: await tab.evaluate(() => window.fromInit ?? null) };",
+					},
+					context,
+				);
+				// A new page on the new worker's connection, back on the old page's URL, without its state, and with the
+				// document-start script the tab was opened with.
+				expect(after.details).toMatchObject({
+					value: { title: "connection-scoped-page", marker: null, fromInit: "yes" },
+				});
+			} finally {
+				await prelude.invoke({ action: "close", name }, context).catch(() => undefined);
+				proxy.stop();
+			}
+		},
+		30_000,
+	);
+
+	// Launches real headless Chromium; skipped where Chrome's system libraries are absent.
+	test.skipIf(!CHROMIUM_AVAILABLE)(
+		"releases a connection-scoped tab whose page closed outside omp instead of re-creating it",
+		async () => {
+			const launched = sharedHeadless;
+			if (!launched || !("browser" in launched)) throw new Error("Expected a shared Puppeteer browser");
+			const proxy = startCdpProxy(launched.wsEndpoint, { scoped: true });
+			const session = makeSession();
+			const prelude = createBrowserPrelude(session);
+			const context = { session, toolCallId: "browser-attach-connection-scoped-closed" };
+			const name = `attach-connection-scoped-closed-${process.pid}-${Math.random().toString(36).slice(2)}`;
+			const url = "data:text/html,<title>connection-scoped-closed</title>";
+
+			try {
+				await prelude.invoke({ action: "open", name, url, app: proxy.url }, context);
+				// Another client closes the page: a connection that sees every target, as omp's never does here.
+				const page = (await launched.browser.pages()).find(candidate => candidate.url() === url);
+				if (!page) throw new Error("Expected the tab's page in the browser");
+				await page.close();
+
+				const error = await rejectionOf(
+					prelude.invoke({ action: "run", name, code: "return await tab.evaluate(() => 1);" }, context),
+				);
+				expect(error instanceof Error ? error.message : String(error)).toContain("page closed outside omp");
+				expect(listTabs().map(tab => tab.name)).not.toContain(name);
+				expect((await launched.browser.pages()).some(candidate => candidate.url() === url)).toBe(false);
+			} finally {
+				await prelude.invoke({ action: "close", name }, context).catch(() => undefined);
+				proxy.stop();
+			}
+		},
+		30_000,
+	);
+
+	// Launches real headless Chromium; skipped where Chrome's system libraries are absent.
+	test.skipIf(!CHROMIUM_AVAILABLE)(
+		"re-adopts a tab's page when the endpoint cannot list its targets",
+		async () => {
+			const launched = sharedHeadless;
+			if (!launched || !("browser" in launched)) throw new Error("Expected a shared Puppeteer browser");
+			const proxy = startCdpProxy(launched.wsEndpoint, { scoped: false, failTargetQueries: true });
+			const session = makeSession();
+			const prelude = createBrowserPrelude(session);
+			const context = { session, toolCallId: "browser-attach-unlisted-targets" };
+			const name = `attach-unlisted-targets-${process.pid}-${Math.random().toString(36).slice(2)}`;
+
+			try {
+				await prelude.invoke(
+					{ action: "open", name, url: "data:text/html,<title>unlisted-targets</title>", app: proxy.url },
+					context,
+				);
+				await prelude.invoke(
+					{ action: "run", name, code: "await tab.evaluate(() => { window.marker = 1; });" },
+					context,
+				);
+				await rejectionOf(prelude.invoke({ action: "run", name, code: END_WORKER }, context));
+				const after = await prelude.invoke(
+					{ action: "run", name, code: "return await tab.evaluate(() => window.marker ?? null);" },
+					context,
+				);
+				// A probe that failed proves nothing about scoping: the new worker adopted the same page, state intact.
+				expect(after.details).toMatchObject({ value: 1 });
+			} finally {
+				await prelude.invoke({ action: "close", name }, context).catch(() => undefined);
+				proxy.stop();
 			}
 		},
 		30_000,
@@ -1066,9 +1393,9 @@ return { observed, window: measured.window, diagnostic: {
 	});
 });
 
-describe("resolveSpawnArgs", () => {
+describe("spawned app arguments", () => {
 	test("normalizes separated and relative Chromium profiles into an absolute switch value", () => {
-		const args = resolveSpawnArgs(
+		const args = normalizeAppArgs(
 			"/usr/bin/google-chrome-stable",
 			["--user-data-dir", "profile", "--incognito"],
 			"/tmp",
@@ -1077,19 +1404,22 @@ describe("resolveSpawnArgs", () => {
 	});
 
 	test("isolates a Flatpak Chromium launcher without treating unrelated apps as browsers", () => {
-		const args = resolveSpawnArgs("/var/lib/flatpak/exports/bin/com.google.Chrome", []);
+		const args = buildSpawnArgs("/var/lib/flatpak/exports/bin/com.google.Chrome", []);
 		expect(args.some(arg => arg.startsWith("--user-data-dir="))).toBe(true);
-		expect(resolveSpawnArgs("/Applications/Slack.app/Contents/MacOS/Slack", ["--foo"])).toEqual(["--foo"]);
+		expect(buildSpawnArgs("/Applications/Slack.app/Contents/MacOS/Slack", ["--foo"])).toEqual([
+			"--foo",
+			"--allow-file-access-from-files",
+		]);
 	});
 
 	test("bypasses the OS keystore only for omp-owned Chromium profiles", () => {
-		const owned = resolveSpawnArgs("/usr/bin/google-chrome-stable", ["--password-store=gnome"]);
+		const owned = buildSpawnArgs("/usr/bin/google-chrome-stable", ["--password-store=gnome"]);
 		expect(owned).toContain("--use-mock-keychain");
 		expect(owned).toContain("--password-store=gnome");
 		expect(owned).not.toContain("--password-store=basic");
 
-		const borrowed = resolveSpawnArgs("/usr/bin/google-chrome-stable", ["--user-data-dir=/home/me/.config/chrome"]);
-		expect(borrowed).toEqual([`--user-data-dir=${path.resolve("/home/me/.config/chrome")}`]);
+		const borrowed = buildSpawnArgs("/usr/bin/google-chrome-stable", ["--user-data-dir=/home/me/.config/chrome"]);
+		expect(borrowed).toEqual(["--user-data-dir=/home/me/.config/chrome", "--allow-file-access-from-files"]);
 	});
 });
 describe("pickElectronTarget relay path", () => {
@@ -1301,6 +1631,30 @@ describe("pickElectronTarget relay path", () => {
 
 		expect(picked).toBe(openedPage);
 		expect(served).toBe(2);
+	});
+
+	it("waits for an explicitly targeted first page when neither /json nor Puppeteer lists one yet", async () => {
+		const targets: Array<Target & { _targetId: string }> = [];
+		const page = makePage([() => {}], RELAY_ENTRIES[1]!.url).page;
+		let served = 0;
+		relay.reload({
+			fetch: () => {
+				if (++served === 1) return Response.json([]);
+				targets.push(makeTarget("PAGE11", page).target);
+				return Response.json(RELAY_ENTRIES);
+			},
+		});
+		expect(await pickElectronTarget(makeBrowser(targets), { relayJson, matcher: "cart" })).toBe(page);
+		expect(served).toBe(2);
+	});
+
+	it("fails at once with recovery guidance when a connected relay lists no eligible tabs", async () => {
+		const listPages = vi.fn(() => Response.json([]));
+		relay.reload({ fetch: listPages });
+		await expect(pickElectronTarget(makeBrowser([]), { relayJson })).rejects.toThrow(
+			"The browser relay is connected but has no eligible tabs to adopt",
+		);
+		expect(listPages).toHaveBeenCalledTimes(1);
 	});
 
 	it("lists relay page ids with their URLs when a target id is missing", async () => {

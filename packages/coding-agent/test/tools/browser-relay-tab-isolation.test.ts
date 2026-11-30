@@ -10,7 +10,10 @@ import {
 	RENDERER_PRIORITY_ARGS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { acquireBrowser, type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
+import {
+	relayExtensionFiles,
+	unpackedExtensionId,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { FOREIGN_FRAME_REFUSAL } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
@@ -34,7 +37,6 @@ import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const ASSETS = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
 
 interface TestWorker {
 	outcome: Promise<Extract<WorkerOutbound, { type: "ready" | "init-failed" }>>;
@@ -251,10 +253,15 @@ async function launchRelayFixture(
 		return { browser, extensionIds, inExtension };
 	}
 	try {
+		const files = await relayExtensionFiles("19.3.0");
 		for (const file of ["manifest.json", "options.html", "options.js"]) {
-			await fs.copyFile(path.join(ASSETS, `${file}.txt`), path.join(extensionDir, file));
+			const content = files[file];
+			if (typeof content !== "string") throw new Error("Missing relay test asset: " + file);
+			await Bun.write(path.join(extensionDir, file), content);
 		}
-		const background = await fs.readFile(path.join(ASSETS, "background.js.txt"), "utf8");
+		const background = files["background.js"];
+		if (typeof background !== "string") throw new Error("Missing relay worker");
+
 		const defaultPort = "var DEFAULT_PORT = 9224;";
 		if (!background.includes(defaultPort)) throw new Error("Relay extension default port not found");
 		// Point the disposable extension at this relay without deferring listener registration.

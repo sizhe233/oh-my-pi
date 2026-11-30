@@ -43,6 +43,7 @@ const REMOVE_TAB_RETRY_MS = 500;
  * after the files change, a Chrome restart re-reads manifest.json but keeps running the old service worker.
  */
 declare const OMP_INSTALL_VERSION: string | undefined;
+declare const OMP_INSTALL_BUILD: string | undefined;
 
 let ws: WebSocket | null = null;
 let reconnectDelay = RECONNECT_MIN_MS;
@@ -129,7 +130,7 @@ async function loadSettings(): Promise<RelaySettings> {
 	};
 }
 
-function snapshot(tab: ChromeTab): TabSnapshot | null {
+function snapshot(tab: chrome.tabs.Tab): TabSnapshot | null {
 	if (tab.id === undefined) return null;
 	return {
 		tabId: tab.id,
@@ -156,6 +157,8 @@ function enqueueGroupOp<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** Move tabs into their named per-window omp session group, creating or reusing it by title. */
+const GROUP_COLORS = ["blue", "cyan", "green", "grey", "orange", "pink", "purple", "red", "yellow"] as const;
+
 async function groupTabs(tabIds: number[], title: string, color: string): Promise<{ grouped: Record<string, number> }> {
 	const byWindow = new Map<number, number[]>();
 	for (const tabId of tabIds) {
@@ -171,7 +174,11 @@ async function groupTabs(tabIds: number[], title: string, color: string): Promis
 		}
 	}
 	const grouped: Record<string, number> = {};
-	for (const [windowId, ids] of byWindow) {
+	const groupColor = GROUP_COLORS.find(candidate => candidate === color);
+	if (!groupColor) throw new Error("Invalid relay tab group color");
+	for (const [windowId, [first, ...rest]] of byWindow) {
+		if (first === undefined) continue;
+		const ids: [number, ...number[]] = [first, ...rest];
 		const existing = await chrome.tabGroups.query({ title, windowId });
 		let groupId: number;
 		if (existing[0]) {
@@ -179,14 +186,14 @@ async function groupTabs(tabIds: number[], title: string, color: string): Promis
 			// Heal duplicate same-title groups left behind by older races.
 			for (const dupe of existing.slice(1)) {
 				const dupeTabs = await chrome.tabs.query({ groupId: dupe.id });
-				const dupeIds = dupeTabs.map(tab => tab.id).filter(id => id !== undefined);
-				if (dupeIds.length > 0) await chrome.tabs.group({ tabIds: dupeIds, groupId });
+				const [dupeFirst, ...dupeRest] = dupeTabs.map(tab => tab.id).filter(id => id !== undefined);
+				if (dupeFirst !== undefined) await chrome.tabs.group({ tabIds: [dupeFirst, ...dupeRest], groupId });
 			}
 			await chrome.tabs.group({ tabIds: ids, groupId });
 		} else {
 			groupId = await chrome.tabs.group({ tabIds: ids });
 		}
-		await chrome.tabGroups.update(groupId, { title, color });
+		await chrome.tabGroups.update(groupId, { title, color: groupColor });
 		for (const id of ids) grouped[String(id)] = groupId;
 	}
 	return { grouped };
@@ -198,8 +205,8 @@ async function restoreGroups(): Promise<void> {
 	for (const group of groups) {
 		if (group.title !== "omp" && !group.title?.startsWith("omp/")) continue;
 		const tabs = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
-		const ids = tabs.map(tab => tab.id).filter(id => id !== undefined);
-		if (ids.length > 0) await chrome.tabs.ungroup(ids).catch(() => {});
+		const [first, ...rest] = tabs.map(tab => tab.id).filter(id => id !== undefined);
+		if (first !== undefined) await chrome.tabs.ungroup([first, ...rest]).catch(() => {});
 	}
 }
 
@@ -257,6 +264,7 @@ async function buildHello(): Promise<ExtToRelayMessage> {
 		browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
 		discardedTabsProtocol: 1, // Keep in sync with the relay protocol version.
 		ompVersion: typeof OMP_INSTALL_VERSION === "string" ? OMP_INSTALL_VERSION : undefined,
+		ompBuild: typeof OMP_INSTALL_BUILD === "string" ? OMP_INSTALL_BUILD : undefined,
 		reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
 		tabs: snapshots,
 		attachedTabIds,
@@ -321,9 +329,11 @@ async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>, origin: Web
 		}
 		case "group":
 			return await enqueueGroupOp(() => groupTabs(msg.tabIds, msg.title, msg.color));
-		case "ungroup":
-			await enqueueGroupOp(() => chrome.tabs.ungroup(msg.tabIds).catch(() => {}));
+		case "ungroup": {
+			const [first, ...rest] = msg.tabIds;
+			if (first !== undefined) await enqueueGroupOp(() => chrome.tabs.ungroup([first, ...rest]).catch(() => {}));
 			return {};
+		}
 		default:
 			// This fork never grants downloads access, even if a previously loaded manifest exposes it.
 			throw new Error("Unsupported browser relay operation");
@@ -343,6 +353,7 @@ function handleRelayMessage(socket: WebSocket, raw: string): void {
 		chrome.runtime.reload();
 		return;
 	}
+	if (msg.t !== "rpc") return;
 	// Answer only on the socket the RPC came in on: RPC ids are local to that connection, and the relay already
 	// failed the call when it closed.
 	const answer = (reply: ExtToRelayMessage): void => {

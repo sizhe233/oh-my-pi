@@ -3,9 +3,8 @@ type Listener = (...args: unknown[]) => void;
 
 const borrowed = { id: 5, url: "https://example.invalid/", active: true, windowId: 1, pinned: false, groupId: -1 };
 const owned = { ...borrowed, id: 7 };
-const session: Record<string, unknown> = Bun.env.PROBE_EMPTY_SESSION === "1"
-	? {}
-	: { relayBrowserSession: "fixture-run", ompCreatedTabIds: [owned.id] };
+const session: Record<string, unknown> =
+	Bun.env.PROBE_EMPTY_SESSION === "1" ? {} : { relayBrowserSession: "fixture-run", ompCreatedTabIds: [owned.id] };
 
 export const probe = {
 	borrowed,

@@ -21,10 +21,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import puppeteer, { type Browser, type Page, type WebWorker } from "puppeteer-core";
+import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const ASSETS = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
 
 const session = {
 	cwd: process.cwd(),
@@ -67,7 +67,10 @@ async function openTabs(browser: Browser, openBackground: (url: string) => Promi
 /** Resolves once the page reads hidden: a session ends after omp's connection closes, a beat after the release. */
 async function waitHidden(target: Page): Promise<void> {
 	// rAF polling would never fire in the hidden tab this waits for.
-	await target.waitForFunction(() => document.visibilityState === "hidden", { polling: 50, timeout: 5_000 });
+	await target.waitForFunction(() => document.visibilityState === "hidden", {
+		polling: 50,
+		timeout: 5_000,
+	});
 }
 
 /** Hovers and clicks the background page through omp, then releases it; hover needs a rendered frame, which a hidden tab never produces. */
@@ -106,32 +109,36 @@ interface RelayFixture {
 
 /** Headless Chromium running the real relay extension against a relay on a free port, with the tabs of {@link openTabs}. */
 async function withRelay(run: (fixture: RelayFixture) => Promise<void>, owned = false): Promise<void> {
-	const port = await findFreeCdpPort();
-	const server = startRelayServer({ port, group: false });
-	const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
+	const server = startRelayServer({
+		port: 0,
+		group: false,
+		installRegistryFile: path.join(root, "omp", "installs.json"),
+	});
 	let browser: Browser | undefined;
+	let install: FixtureRelayExtension | undefined;
 	try {
-		for (const file of ["manifest.json", "options.html", "options.js"]) {
-			await fs.copyFile(path.join(ASSETS, `${file}.txt`), path.join(extensionDir, file));
-		}
-		const background = await Bun.file(path.join(ASSETS, "background.js.txt")).text();
-		// Point the disposable extension at this relay before its code can dial a user's default relay.
-		await Bun.write(
-			path.join(extensionDir, "background.js"),
-			`chrome.storage.local.set({ port: ${port} }).then(() => {\n${background}\n});`,
-		);
+		install = await prepareRelayExtension(root, server.port);
+		const userDataDir = path.join(root, "profile");
+		await install.configureProfile(userDataDir);
 		browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
 			pipe: true,
-			enableExtensions: [extensionDir],
+			enableExtensions: true,
+			userDataDir,
+			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
 			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
 		});
+		await browser.installExtension(install.dir);
+		const workerUrl = `chrome-extension://${install.id}/background.js`;
 		const extension = await (
-			await browser.waitForTarget(target => target.type() === "service_worker", { timeout: 15_000 })
+			await browser.waitForTarget(target => target.type() === "service_worker" && target.url() === workerUrl, {
+				timeout: 15_000,
+			})
 		).worker();
 		if (!extension) throw new Error("Missing relay extension worker");
-		const cdpUrl = `http://127.0.0.1:${port}`;
+		const cdpUrl = `http://127.0.0.1:${server.port}`;
 		expect(await waitForRelayExtension(cdpUrl)).toBe("ready");
 		const target = owned
 			? await openHuman(browser)
@@ -140,9 +147,13 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>, owned = 
 				);
 		await run({ cdpUrl, extension, target, browser });
 	} finally {
-		await browser?.close();
-		server.stop();
-		await fs.rm(extensionDir, { recursive: true, force: true });
+		try {
+			await browser?.close();
+		} finally {
+			server.stop();
+			await install?.dispose();
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	}
 }
 

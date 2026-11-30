@@ -34,13 +34,15 @@ socket.close();
 probe.lateCreate.resolve({ ...probe.borrowed, id: 10 });
 await settle();
 
-console.log(JSON.stringify({
-	urls: probe.sockets.map(candidate => candidate.url),
-	preflights: probe.preflights,
-	sent: probe.sent,
-	blockedApiReads: probe.blockedApiReads,
-	createCalls: probe.createCalls,
-	afterCreate,
-	afterRemoval,
-	removed: probe.removed,
-}));
+console.log(
+	JSON.stringify({
+		urls: probe.sockets.map(candidate => candidate.url),
+		preflights: probe.preflights,
+		sent: probe.sent,
+		blockedApiReads: probe.blockedApiReads,
+		createCalls: probe.createCalls,
+		afterCreate,
+		afterRemoval,
+		removed: probe.removed,
+	}),
+);

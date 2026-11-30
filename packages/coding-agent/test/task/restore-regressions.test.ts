@@ -27,7 +27,7 @@ import type { SubSession } from "@oh-my-pi/pi-coding-agent/session/sub-sessions"
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { isTerminalYieldResult } from "@oh-my-pi/pi-coding-agent/task/yield-result";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 

@@ -4,9 +4,9 @@
  * intentional user-facing output.
  */
 import * as path from "node:path";
-import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { probeRelayServer } from "../tools/browser/relay/daemon";
-import { defaultRelayExtensionDir, writeRelayExtension } from "../tools/browser/relay/extension-files";
+import { defaultRelayExtensionDir } from "../tools/browser/relay/extension-files";
+import { installRelayExtension } from "../tools/browser/relay/installs";
 import { DEFAULT_RELAY_URL } from "../tools/browser/relay/kind";
 import { type RelayServer, startRelayServer } from "../tools/browser/relay/server";
 
@@ -37,7 +37,7 @@ export async function runBrowserRelayCommand(args: BrowserRelayCommandArgs): Pro
 
 async function runInstall(dirOverride: string | undefined): Promise<void> {
 	const dir = dirOverride ? path.resolve(dirOverride) : defaultRelayExtensionDir();
-	await writeRelayExtension(dir, VERSION);
+	await installRelayExtension(dir);
 	console.log(`Installed the OMP Browser Relay extension to ${dir}`);
 	console.log("");
 	console.log("Finish setup in Chrome:");

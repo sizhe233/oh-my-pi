@@ -1,9 +1,10 @@
 import * as nodeFs from "node:fs";
+import { relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it, onTestFinished, spyOn } from "bun:test";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -77,11 +78,14 @@ async function launchIsolatedRelay(root: string, scope: SharedTargetScope) {
 	};
 	const close = () => (closing ??= dispose());
 	try {
-		const assets = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
+		const files = await relayExtensionFiles("19.3.0");
 		for (const file of ["manifest.json", "options.html", "options.js"]) {
-			await Bun.write(path.join(extension, file), Bun.file(path.join(assets, `${file}.txt`)));
+			const text = files[file];
+			if (typeof text !== "string") throw new Error("Missing bundled fixture file: " + file);
+			await Bun.write(path.join(extension, file), text);
 		}
-		const bundle = await Bun.file(path.join(assets, "background.js.txt")).text();
+		const bundle = files["background.js"];
+		if (typeof bundle !== "string") throw new Error("Missing bundled worker");
 		const defaultPort = "var DEFAULT_PORT = 9224;";
 		if (!bundle.includes(defaultPort)) throw new Error("Relay extension default port not found");
 		await Bun.write(
@@ -339,6 +343,27 @@ describe("browser open options CDP helpers", () => {
 		}
 		expect(await Bun.file(path.join(directory, "report.txt", "notes.txt")).text()).toBe("notes");
 		expect(await Bun.file(saved).text()).toBe("bytes");
+	});
+
+	it("publishes under the suggested name after a transient Windows share lock", async () => {
+		const { directory, elsewhere, complete } = await fakeDownloads();
+		const guid = crypto.randomUUID();
+		const saved = path.join(elsewhere, guid);
+		const target = path.join(directory, "report.txt");
+		await Bun.write(saved, "download bytes");
+		const platform = process.platform;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		const rename = spyOn(nodeFs.promises, "rename").mockImplementationOnce(async () => {
+			throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
+		});
+		try {
+			expect(await complete(guid, saved)).toBe(target);
+		} finally {
+			rename.mockRestore();
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+		}
+		expect(await Bun.file(target).text()).toBe("download bytes");
+		expect(await Bun.file(saved).exists()).toBe(false);
 	});
 
 	it("keeps the same-named file when a cross-device move fails to copy", async () => {
@@ -1314,5 +1339,17 @@ await Promise.withResolvers().promise;`;
 		const download = returnedValue(await invoke({ action: "run", name, code })) as { path: string };
 		tempDirs.push(path.dirname(download.path));
 		expect(await Bun.file(download.path).text()).toBe("export payload");
+	});
+});
+
+describe("buildHeadlessLaunchArgs window placement", () => {
+	const OFFSCREEN = "--window-position=-10000,-10000";
+	const vp = { width: 800, height: 600 };
+
+	it("moves only the Windows headless window off-screen", () => {
+		expect(buildHeadlessLaunchArgs(vp, { headless: true, platform: "win32" })).toContain(OFFSCREEN);
+		expect(buildHeadlessLaunchArgs(vp, { headless: false, platform: "win32" })).not.toContain(OFFSCREEN);
+		expect(buildHeadlessLaunchArgs(vp, { headless: true, platform: "linux" })).not.toContain(OFFSCREEN);
+		expect(buildHeadlessLaunchArgs(vp, { headless: true, platform: "darwin" })).not.toContain(OFFSCREEN);
 	});
 });

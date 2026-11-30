@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	MAIN_AGENT_ID,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -223,6 +228,10 @@ describe("AgentLifecycleManager", () => {
 		expect(await lifecycle.reclaimDeadCorpse("Corpse-Sub", adopted)).toBe(false);
 
 		// The corpse is reclaimed, and its id becomes registerable again.
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => ({ refused: "it ran isolated" }),
+			() => TTL,
+		);
 		expect(await lifecycle.reclaimDeadCorpse("Corpse-Sub", corpse)).toBe(true);
 		expect(registry.get("Corpse-Sub")).toBeUndefined();
 		const respawn = registry.registerIfAvailable(
@@ -380,6 +389,37 @@ describe("AgentLifecycleManager", () => {
 		expect(revived.disposeCalls()).toBe(1);
 	});
 
+	it("keeps the replacement agent parkable when a stale cold-revive factory finishes", async () => {
+		const id = "ReplacedDuringColdRevive";
+		registry.register({
+			id,
+			displayName: id,
+			kind: "sub",
+			status: "parked",
+			sessionFile: "/old.jsonl",
+			session: null,
+		});
+		const ready = Promise.withResolvers<void>();
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => {
+				await ready.promise;
+				return async () => makeSessionStub().session;
+			},
+			() => 0,
+		);
+
+		const stale = lifecycle.ensureLive(id);
+		const live = makeSessionStub();
+		const replacement = registerIdleSub(id, live.session);
+		lifecycle.adopt(id, { idleTtlMs: 0 }, replacement);
+		ready.resolve();
+
+		await expect(stale).rejects.toThrow(/changed while its persisted session was being prepared/);
+		await lifecycle.park(id);
+		expect(replacement.status).toBe("parked");
+		expect(live.disposeCalls()).toBe(1);
+	});
+
 	it("a persisted factory that declines leaves the parked ref transcript-only", async () => {
 		registry.register({
 			id: "7-Sub",
@@ -395,6 +435,32 @@ describe("AgentLifecycleManager", () => {
 		);
 
 		await expect(lifecycle.ensureLive("7-Sub")).rejects.toThrow(/cannot be revived.*no reviver registered/);
+	});
+
+	it("a permanently refused revive names the cause and is not retried on later wakes", async () => {
+		const ref = registry.register({
+			id: "7b-Sub",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: "/tmp/7b-Sub.jsonl",
+			status: "parked",
+		});
+		let factoryCalls = 0;
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => {
+				factoryCalls++;
+				return { refused: "it ran isolated" };
+			},
+			() => TTL,
+		);
+
+		await expect(lifecycle.ensureLive("7b-Sub")).rejects.toThrow(
+			'Agent "7b-Sub" is parked and cannot be resumed: it ran isolated. Its transcript remains readable at history://7b-Sub.',
+		);
+		await expect(lifecycle.ensureLive("7b-Sub")).rejects.toThrow(/cannot be resumed: it ran isolated/);
+		expect(await lifecycle.reclaimDeadCorpse(ref.id, ref)).toBe(true);
+		expect(factoryCalls).toBe(1);
 	});
 
 	it("a failed cold revive is not sticky: the next ensureLive re-runs the factory", async () => {
@@ -587,6 +653,80 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("7-Sub")?.session).toBeNull();
 	});
 
+	it("does not revive the next owner of an id while the previous owner's park is disposing", async () => {
+		const disposing = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const id = "ReplacedWhileParking";
+		const original = makeSessionStub(async () => {
+			disposing.resolve();
+			await finish.promise;
+		});
+		const ref = registerIdleSub(id, original.session);
+		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		const parking = lifecycle.park(id);
+		await disposing.promise;
+		const live = lifecycle.ensureLive(id);
+		const replacement = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			status: "parked",
+			session: null,
+			sessionFile: `/new/${id}.jsonl`,
+		});
+		const revive = vi.fn(async () => makeSessionStub().session);
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => revive,
+			() => 0,
+		);
+		finish.resolve();
+		await parking;
+		await expect(live).rejects.toThrow(/changed while waiting/);
+		expect(replacement.session).toBeNull();
+		expect(revive).not.toHaveBeenCalled();
+	});
+
+	it("does not revive the next owner of an id that took over while a killed agent was reopening", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-reopen-replaced-");
+		const id = "ReplacedWhileReopening";
+		const sessionFile = path.join(tempDir.path(), `${id}.jsonl`);
+		await Bun.write(sessionFile, "");
+		const killed = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: makeSessionStub().session,
+			sessionFile,
+			status: "running",
+		});
+		expect(await lifecycle.release(id, killed, { tombstone: true })).toBe(true);
+		const revive = vi.fn(async () => makeSessionStub().session);
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => revive,
+			() => 0,
+		);
+
+		// Swap in a new owner while the reopen awaits the tombstone removal.
+		let replacement: AgentRef | undefined;
+		vi.spyOn(fsp, "rm").mockImplementation((async (target: string) => {
+			if (!target.endsWith(".tombstone")) return;
+			const reopened = registry.get(id);
+			if (reopened) registry.unregister(id, reopened);
+			replacement = registry.register({
+				id,
+				displayName: "task",
+				kind: "sub",
+				status: "parked",
+				session: null,
+				sessionFile: `/new/${id}.jsonl`,
+			});
+		}) as typeof fsp.rm);
+
+		await expect(lifecycle.ensureLive(id)).rejects.toThrow(/changed while reopening/);
+		expect(replacement?.session).toBeNull();
+		expect(revive).not.toHaveBeenCalled();
+	});
+
 	it("ensureLive during pre-detach park cancels park and keeps the live session", async () => {
 		const gate = deferred();
 		const stub = makeSessionStub(() => gate.promise);
@@ -635,6 +775,92 @@ describe("AgentLifecycleManager", () => {
 			await parking;
 			await revival.catch(() => {});
 		}
+	});
+
+	it("a same-turn kill rejects the caller that cancelled the park, but a later call can revive", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-kill-cancelled-park-");
+		const id = "KillCancelledPark";
+		const disposing = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const original = makeSessionStub(() => {
+			disposing.resolve();
+			return finish.promise;
+		});
+		const ref = registerIdleSub(id, original.session, path.join(tempDir.path(), `${id}.jsonl`));
+		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		const revived = makeSessionStub();
+		const factory = vi.fn(async () => async () => revived.session);
+		lifecycle.setPersistedSubagentReviverFactory(factory, () => 0);
+
+		const parking = lifecycle.park(id);
+		const live = lifecycle.ensureLive(id);
+		const killing = lifecycle.release(id, ref, { tombstone: true });
+		try {
+			await expect(live).rejects.toThrow(/changed while waiting/);
+			await disposing.promise;
+			// The park has finished and the ref is aborted, but release still owns disposal.
+			await expect(lifecycle.ensureLive(id)).rejects.toThrow(/still shutting down/);
+			expect(factory).not.toHaveBeenCalled();
+		} finally {
+			finish.resolve();
+			await Promise.all([parking, killing]);
+		}
+		expect(original.disposeCalls()).toBe(1);
+		expect(registry.get(id)).toBe(ref);
+		expect(ref).toMatchObject({ status: "aborted", session: null });
+		expect(await lifecycle.ensureLive(id)).toBe(revived.session);
+		expect(registry.get(id)).not.toBe(ref);
+	});
+
+	it("rejects park waiters and new callers while a plain release disposes the session", async () => {
+		const id = "RemoveWhileParking";
+		const disposing = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const original = makeSessionStub(() => {
+			disposing.resolve();
+			return finish.promise;
+		});
+		const ref = registerIdleSub(id, original.session);
+		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+
+		const parking = lifecycle.park(id);
+		const waiter = lifecycle.ensureLive(id);
+		const removing = lifecycle.release(id, ref);
+		try {
+			await expect(waiter).rejects.toThrow(/changed while waiting/);
+			await disposing.promise;
+			await expect(lifecycle.ensureLive(id)).rejects.toThrow(/being removed and cannot be revived/);
+		} finally {
+			finish.resolve();
+			await Promise.all([parking, removing]);
+		}
+		expect(original.disposeCalls()).toBe(1);
+		expect(registry.get(id)).toBeUndefined();
+	});
+
+	it("a kill waiting for a detached park does not fence a replacement with the same id", async () => {
+		const id = "KillReplacedPark";
+		const disposing = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const original = makeSessionStub(() => {
+			disposing.resolve();
+			return finish.promise;
+		});
+		const ref = registerIdleSub(id, original.session, null);
+		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		const parking = lifecycle.park(id);
+		await disposing.promise;
+		const stale = lifecycle.ensureLive(id);
+		const killing = lifecycle.release(id, ref, { tombstone: true });
+		const replacementSession = makeSessionStub().session;
+		const replacement = registerIdleSub(id, replacementSession);
+		const fresh = lifecycle.ensureLive(id);
+		finish.resolve();
+
+		await Promise.all([expect(stale).rejects.toThrow(/changed while waiting/), parking, killing]);
+		expect(await fresh).toBe(replacementSession);
+		expect(registry.get(id)).toBe(replacement);
+		expect(replacement.status).toBe("idle");
 	});
 
 	it("ensureLive after park detaches waits for dispose then revives once", async () => {
@@ -896,29 +1122,32 @@ describe("AgentLifecycleManager", () => {
 		expect(restoredRegistry.get(workerId)?.status).toBe("parked");
 	});
 
-	it("a killed transcript no reviver can rebuild stays killed", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-reopen-refused-");
-		const workerSessionFile = path.join(tempDir.path(), "Refused-Sub.jsonl");
-		await Bun.write(workerSessionFile, "");
-		const killed = registry.register({
-			id: "Refused-Sub",
-			displayName: "task",
-			kind: "sub",
-			session: makeSessionStub().session,
-			sessionFile: workerSessionFile,
-			status: "running",
-		});
-		expect(await lifecycle.release("Refused-Sub", killed, { tombstone: true })).toBe(true);
-		lifecycle.setPersistedSubagentReviverFactory(
-			async () => undefined,
-			() => 0,
-		);
+	it.each([undefined, { refused: "it ran isolated" }])(
+		"a killed transcript no reviver can rebuild stays killed (%j)",
+		async refusal => {
+			using tempDir = TempDir.createSync("@omp-lifecycle-reopen-refused-");
+			const workerSessionFile = path.join(tempDir.path(), "Refused-Sub.jsonl");
+			await Bun.write(workerSessionFile, "");
+			const killed = registry.register({
+				id: "Refused-Sub",
+				displayName: "task",
+				kind: "sub",
+				session: makeSessionStub().session,
+				sessionFile: workerSessionFile,
+				status: "running",
+			});
+			expect(await lifecycle.release("Refused-Sub", killed, { tombstone: true })).toBe(true);
+			lifecycle.setPersistedSubagentReviverFactory(
+				async () => refusal,
+				() => 0,
+			);
 
-		await expect(lifecycle.ensureLive("Refused-Sub")).rejects.toThrow(/cannot be resumed/);
-		expect(registry.get("Refused-Sub")).toBe(killed);
-		expect(killed.status).toBe("aborted");
-		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(true);
-	});
+			await expect(lifecycle.ensureLive("Refused-Sub")).rejects.toThrow(/cannot be resumed/);
+			expect(registry.get("Refused-Sub")).toBe(killed);
+			expect(killed.status).toBe("aborted");
+			expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(true);
+		},
+	);
 
 	it("publishes an aborted status only after the session is detached", async () => {
 		const stub = makeSessionStub();

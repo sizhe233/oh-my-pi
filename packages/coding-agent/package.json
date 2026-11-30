@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.0.1",
+	"version": "19.3.0",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -169,8 +169,8 @@
 			"import": "./src/dap/*.ts"
 		},
 		"./debug": {
-			"types": "./src/debug/index.ts",
-			"import": "./src/debug/index.ts"
+			"types": "./src/debug/index.tsx",
+			"import": "./src/debug/index.tsx"
 		},
 		"./debug/*": {
 			"types": "./src/debug/*.ts",
@@ -296,6 +296,14 @@
 			"types": "./src/ghidra/*.ts",
 			"import": "./src/ghidra/*.ts"
 		},
+		"./binja": {
+			"types": "./src/binja/index.ts",
+			"import": "./src/binja/index.ts"
+		},
+		"./binja/*": {
+			"types": "./src/binja/*.ts",
+			"import": "./src/binja/*.ts"
+		},
 		"./ida": {
 			"types": "./src/ida/index.ts",
 			"import": "./src/ida/index.ts"
@@ -368,13 +376,9 @@
 			"types": "./src/mcp/*.ts",
 			"import": "./src/mcp/*.ts"
 		},
-		"./mcp/transports": {
-			"types": "./src/mcp/transports/index.ts",
-			"import": "./src/mcp/transports/index.ts"
-		},
-		"./mcp/transports/*": {
-			"types": "./src/mcp/transports/*.ts",
-			"import": "./src/mcp/transports/*.ts"
+		"./mcp/host/*": {
+			"types": "./src/mcp/host/*.ts",
+			"import": "./src/mcp/host/*.ts"
 		},
 		"./memories": {
 			"types": "./src/memories/index.ts",
@@ -415,10 +419,6 @@
 		"./modes/acp/*": {
 			"types": "./src/modes/acp/*.ts",
 			"import": "./src/modes/acp/*.ts"
-		},
-		"./modes/components": {
-			"types": "./src/modes/components/index.ts",
-			"import": "./src/modes/components/index.ts"
 		},
 		"./modes/components/*": {
 			"types": "./src/modes/components/*.ts",
@@ -508,10 +508,6 @@
 			"types": "./src/web/*.ts",
 			"import": "./src/web/*.ts"
 		},
-		"./web/scrapers": {
-			"types": "./src/web/scrapers/index.ts",
-			"import": "./src/web/scrapers/index.ts"
-		},
 		"./web/scrapers/*": {
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"
@@ -560,7 +556,6 @@
 		"@oh-my-pi/pi-wire": "catalog:",
 		"@oh-my-pi/snapcompact": "catalog:",
 		"@opentelemetry/api": "catalog:",
-		"@opentelemetry/api-logs": "catalog:",
 		"@opentelemetry/context-async-hooks": "catalog:",
 		"@opentelemetry/exporter-logs-otlp-proto": "catalog:",
 		"@opentelemetry/exporter-metrics-otlp-proto": "catalog:",
@@ -568,9 +563,8 @@
 		"@opentelemetry/resources": "catalog:",
 		"@opentelemetry/sdk-logs": "catalog:",
 		"@opentelemetry/sdk-metrics": "catalog:",
-		"@opentelemetry/sdk-trace-base": "catalog:",
-		"@opentelemetry/sdk-trace-node": "catalog:",
-		"axe-core": "4.13.0",
+		"@opentelemetry/sdk-trace": "catalog:",
+		"axe-core": "4.14.1",
 		"puppeteer-core": "catalog:"
 	},
 	"devDependencies": {

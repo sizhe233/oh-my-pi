@@ -381,18 +381,19 @@ async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
 	}
 }
 
+const DEFAULT_LOCAL_EMBEDDING_BATCH_SIZE = 8;
 const DEFAULT_EMBEDDING_BATCH_SIZE = 64;
 
 /**
- * Max texts per `/embeddings` request. Some hosted providers cap the inputs per
- * request (DashScope: 10), and a rejected request fails the whole call. Reads the
- * runtime scope's `embeddings.batchSize`, then `MNEMOPI_EMBEDDING_BATCH_SIZE`, then 64.
+ * Max texts per embedding request. Local inference uses smaller requests so
+ * ordinary CPU batches stay below the host's hung-worker timeout. Hosted APIs
+ * default to 64; both paths honor the runtime override and environment fallback.
  */
-function embeddingBatchSize(): number {
+function embeddingBatchSize(defaultSize: number = DEFAULT_EMBEDDING_BATCH_SIZE): number {
 	return (
 		positiveBatchSize(activeEmbeddingOptions()?.batchSize) ??
 		positiveBatchSize(Number.parseInt($env.MNEMOPI_EMBEDDING_BATCH_SIZE ?? "", 10)) ??
-		DEFAULT_EMBEDDING_BATCH_SIZE
+		defaultSize
 	);
 }
 
@@ -517,13 +518,19 @@ async function embedApiBatch(texts: readonly string[], role: EmbeddingRole): Pro
 	}
 }
 
+// Same level policy as the local-model failures: debug, or warn when runtime debug is on.
+function logProviderFailure(message: string, error: unknown, context?: Record<string, unknown>): void {
+	logger[mnemopiDebugEnabled() ? "warn" : "debug"](message, { ...context, error: String(error) });
+}
+
 async function providerAvailable(provider: EmbeddingProvider): Promise<boolean> {
 	if (provider.available === undefined) {
 		return true;
 	}
 	try {
 		return await provider.available();
-	} catch {
+	} catch (error) {
+		logProviderFailure("mnemopi: embedding provider availability check failed", error);
 		return false;
 	}
 }
@@ -631,7 +638,8 @@ export async function embed(
 		if (options?.allowRemote?.("") === false) return null;
 		try {
 			return await collectMatrix(await activeProvider.embed(texts));
-		} catch {
+		} catch (error) {
+			logProviderFailure("mnemopi: embedding provider failed", error, { textCount: texts.length });
 			return null;
 		}
 	}
@@ -639,7 +647,8 @@ export async function embed(
 		if (options?.allowRemote?.("") === false) return null;
 		try {
 			return await collectMatrix(await providerOverride.embed(texts));
-		} catch {
+		} catch (error) {
+			logProviderFailure("mnemopi: embedding provider failed", error, { textCount: texts.length });
 			return null;
 		}
 	}
@@ -658,7 +667,12 @@ export async function embed(
 		return null;
 	}
 	try {
-		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed([...texts])));
+		const size = embeddingBatchSize(DEFAULT_LOCAL_EMBEDDING_BATCH_SIZE);
+		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(texts.slice(0, size))));
+		for (let offset = size; offset < texts.length; offset += size) {
+			const part = texts.slice(offset, offset + size);
+			vectors.push(...(await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(part)))));
+		}
 		if (vectors.length === 1) {
 			const vector = vectors[0];
 			if (vector !== undefined) {
