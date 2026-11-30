@@ -51,12 +51,13 @@ jobs:
           set -euo pipefail
           bun -e 'const [major, minor] = Bun.version.split(".").map(Number); if (major < 1 || (major === 1 && minor < 4)) throw new Error(`Bun >=1.4 required, got ${Bun.version}`)'
           bun install --frozen-lockfile
-      - name: Build extension and check committed embedded assets
+      - name: Build extension and verify bundled and packed authority
         shell: bash
         run: |
           set -euo pipefail
           bun run --cwd packages/browser-relay build
           git diff --exit-code -- packages/coding-agent/src/tools/browser/relay/extension-assets
+          python3 scripts/check-fork-relay-bundle.py
       - name: Build Linux test and Windows baseline native addons
         shell: bash
         run: |
