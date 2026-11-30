@@ -32,6 +32,15 @@ V19_DELETIONS = frozenset((
     "crates/pi-shell/src/shell.rs",
     "packages/coding-agent/test/tools/browser-shared-wedge.test.ts",
 ))
+# Exact Git index shapes for the v19.3.0 transition. The reviewed product
+# port and unchanged manifest boundary are still required before any import.
+V193_RESOLUTION_RELEASE = ("v19.3.0", "828ffec8b1250c7da95df78d6ce27857ae9a8df7")
+V193_DELETIONS = frozenset((
+    "packages/browser-relay/extension/chrome.d.ts",
+    "packages/coding-agent/src/tools/browser/relay/extension-assets/background.js.txt",
+    "packages/tui/src/overlays/mcp-add-wizard.ts",
+))
+V193_MANIFEST_REFERENCE = "packages/coding-agent/src/tools/browser/relay/extension-assets/manifest.json.txt"
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 TAG_PATTERN = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -192,11 +201,15 @@ RESOLUTION_STAGES = {
 
 
 def resolution_layout(review: dict, path: str) -> tuple[dict[str, str], str | None]:
-    if (review.get("releaseTag"), review.get("upstreamSha")) == V19_RESOLUTION_RELEASE:
+    identity = (review.get("releaseTag"), review.get("upstreamSha"))
+    if identity in (V19_RESOLUTION_RELEASE, V193_RESOLUTION_RELEASE):
         if path == V19_EXECUTABLE:
             return dict.fromkeys(RESOLUTION_STAGES, "100755"), "100755"
-        if path in V19_DELETIONS:
+        deletions = V19_DELETIONS if identity == V19_RESOLUTION_RELEASE else V193_DELETIONS
+        if path in deletions:
             return {"1": "100644", "2": "100644"}, None
+    if identity == V193_RESOLUTION_RELEASE and path == V193_MANIFEST_REFERENCE:
+        return {"1": "100644", "2": "100644"}, "100644"
     return dict.fromkeys(RESOLUTION_STAGES, "100644"), "100644"
 
 

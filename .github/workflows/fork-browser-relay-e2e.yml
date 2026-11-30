@@ -74,18 +74,27 @@ jobs:
            run: |
               $ErrorActionPreference = 'Stop'
               $extension = Join-Path $env:RUNNER_TEMP 'omp-e2e-extension'
-              New-Item -ItemType Directory -Force $extension | Out-Null
-              Push-Location packages/browser-relay
-              bun build extension/background.ts --target browser --outfile "$extension/background.js"
-              Pop-Location
-              if ($LASTEXITCODE -ne 0) { throw 'Extension build failed' }
-              foreach ($name in @('manifest.json', 'options.html', 'options.js')) {
-                Copy-Item "packages/browser-relay/extension/$name" "$extension/$name"
-              }
-              foreach ($name in @('background.js', 'manifest.json', 'options.html', 'options.js')) {
-                $built = (Get-FileHash "$extension/$name" -Algorithm SHA256).Hash
-                $embedded = (Get-FileHash "packages/coding-agent/src/tools/browser/relay/extension-assets/$name.txt" -Algorithm SHA256).Hash
-                if ($built -cne $embedded) { throw "Embedded extension mismatch: $name" }
+              $release = (Get-Content -Raw packages/coding-agent/package.json | ConvertFrom-Json).version
+              if ($release -ceq '19.3.0') {
+                bun run --cwd packages/browser-relay gen:embedded
+                if ($LASTEXITCODE -ne 0) { throw 'Extension bundle failed' }
+                python scripts/check-fork-relay-bundle.py --stage-e2e "$extension"
+                if ($LASTEXITCODE -ne 0) { throw 'Extension authority or parity check failed' }
+              } else {
+                if ($release -cne '19.0.1') { throw 'Unreviewed fork relay build path' }
+                New-Item -ItemType Directory -Force $extension | Out-Null
+                Push-Location packages/browser-relay
+                bun build extension/background.ts --target browser --outfile "$extension/background.js"
+                Pop-Location
+                if ($LASTEXITCODE -ne 0) { throw 'Extension build failed' }
+                foreach ($name in @('manifest.json', 'options.html', 'options.js')) {
+                  Copy-Item "packages/browser-relay/extension/$name" "$extension/$name"
+                }
+                foreach ($name in @('background.js', 'manifest.json', 'options.html', 'options.js')) {
+                  $built = (Get-FileHash "$extension/$name" -Algorithm SHA256).Hash
+                  $embedded = (Get-FileHash "packages/coding-agent/src/tools/browser/relay/extension-assets/$name.txt" -Algorithm SHA256).Hash
+                  if ($built -cne $embedded) { throw "Embedded extension mismatch: $name" }
+                }
               }
               "OMP_E2E_EXTENSION_DIR=$extension" >> $env:GITHUB_ENV
               "OMP_E2E_REPORT_DIR=$env:RUNNER_TEMP/omp-e2e-report" >> $env:GITHUB_ENV

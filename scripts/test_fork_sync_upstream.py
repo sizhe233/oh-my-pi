@@ -267,6 +267,30 @@ class SyncFixture(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "100644"):
                 SYNC.load_resolutions(base, upstream, ancestor, "v19.0.1")
 
+    def test_v193_special_paths_do_not_extend_to_other_versions_or_paths(self):
+        tag, upstream = SYNC.V193_RESOLUTION_RELEASE
+        identity = {"releaseTag": tag, "upstreamSha": upstream}
+        absent = {"1": "100644", "2": "100644"}, None
+        ordinary = dict.fromkeys(SYNC.RESOLUTION_STAGES, "100644"), "100644"
+        executable = dict.fromkeys(SYNC.RESOLUTION_STAGES, "100755"), "100755"
+        for path in SYNC.V193_DELETIONS:
+            with self.subTest(path=path):
+                self.assertEqual(SYNC.resolution_layout(identity, path), absent)
+                self.assertEqual(SYNC.resolution_layout({**identity, "upstreamSha": "0" * 40}, path), ordinary)
+                self.assertEqual(SYNC.resolution_layout({**identity, "releaseTag": "v19.3.1"}, path), ordinary)
+        self.assertEqual(SYNC.resolution_layout(identity, SYNC.V19_EXECUTABLE), executable)
+        self.assertEqual(
+            SYNC.resolution_layout(identity, SYNC.V193_MANIFEST_REFERENCE),
+            ({"1": "100644", "2": "100644"}, "100644"),
+        )
+        self.assertEqual(
+            SYNC.resolution_layout({**identity, "releaseTag": "v19.3.1"}, SYNC.V193_MANIFEST_REFERENCE),
+            ordinary,
+        )
+        self.assertEqual(SYNC.resolution_layout(identity, "scripts/example.ts"), ordinary)
+        for path in SYNC.V19_DELETIONS:
+            self.assertEqual(SYNC.resolution_layout(identity, path), ordinary)
+
     def test_reviewed_conflict_preserves_exact_bytes_history_and_replays_deterministically(self):
         """Reviewed combined bytes are published with audit provenance and reproduce on retries."""
         self.reviewed_conflict()
